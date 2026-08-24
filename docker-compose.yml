@@ -1,0 +1,133 @@
+services:
+
+  # ---------------------------------------------------------------------
+  # Persistance : stockage du brut (schema raw), puis des couches silver
+  # et gold produites par Spark
+  # ---------------------------------------------------------------------
+  postgres:
+    image: postgres:16
+    container_name: airline_postgres
+    environment:
+      POSTGRES_USER: airline
+      POSTGRES_PASSWORD: airline
+      POSTGRES_DB: airline
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U airline -d airline"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  # ---------------------------------------------------------------------
+  # Cluster Spark (un vrai master, pas de local[*])
+  # ---------------------------------------------------------------------
+  spark-master:
+    image: apache/spark:3.5.9-scala2.12-java17-python3-r-ubuntu
+    container_name: spark_master
+    user: root
+    command: >
+      /opt/spark/bin/spark-class org.apache.spark.deploy.master.Master
+      --host spark-master --port 7077 --webui-port 8080
+    ports:
+      - "8080:8080"   # UI Spark master
+
+  spark-worker:
+    image: apache/spark:3.5.9-scala2.12-java17-python3-r-ubuntu
+    container_name: spark_worker
+    user: root
+    command: >
+      /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker
+      spark://spark-master:7077 --cores 2 --memory 2G --webui-port 8081
+    depends_on:
+      - spark-master
+
+  # ---------------------------------------------------------------------
+  # 1) Ingestion : lit les CSV bruts depuis le volume ./data et les
+  #    persiste tels quels dans postgres (schema raw), avant toute
+  #    transformation.
+  # ---------------------------------------------------------------------
+  ingestion:
+    build: ./ingestion
+    container_name: airline_ingestion
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ${DATA_PATH:-./data}:/data:ro
+    environment:
+      PGHOST: postgres
+      PGPORT: 5432
+      PGDATABASE: airline
+      PGUSER: airline
+      PGPASSWORD: airline
+      DATA_PATH: /data
+    restart: "no"
+
+  # ---------------------------------------------------------------------
+  # 2) Couche SILVER : lit raw.*, nettoie/valide/déduplique, écrit silver.*
+  #    (+ gold.data_quality_report). Connecté à spark://spark-master:7077.
+  # ---------------------------------------------------------------------
+  spark-silver:
+    build: ./spark-job
+    container_name: airline_spark_silver
+    command: ["silver_job.py"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      ingestion:
+        condition: service_completed_successfully
+      spark-master:
+        condition: service_started
+      spark-worker:
+        condition: service_started
+    environment:
+      SPARK_MASTER_URL: spark://spark-master:7077
+      PGHOST: postgres
+      PGPORT: 5432
+      PGDATABASE: airline
+      PGUSER: airline
+      PGPASSWORD: airline
+    restart: "no"
+
+  # ---------------------------------------------------------------------
+  # 3) Couche GOLD : lit silver.*, calcule les tables d'insights métier,
+  #    écrit gold.*. Connecté à spark://spark-master:7077.
+  # ---------------------------------------------------------------------
+  spark-gold:
+    build: ./spark-job
+    container_name: airline_spark_gold
+    command: ["gold_job.py"]
+    depends_on:
+      spark-silver:
+        condition: service_completed_successfully
+    environment:
+      SPARK_MASTER_URL: spark://spark-master:7077
+      PGHOST: postgres
+      PGPORT: 5432
+      PGDATABASE: airline
+      PGUSER: airline
+      PGPASSWORD: airline
+    restart: "no"
+
+  # ---------------------------------------------------------------------
+  # 4) Restitution : dashboard Streamlit branché sur le schema gold
+  # ---------------------------------------------------------------------
+  dashboard:
+    build: ./dashboard
+    container_name: airline_dashboard
+    depends_on:
+      spark-gold:
+        condition: service_completed_successfully
+    ports:
+      - "8501:8501"
+    environment:
+      PGHOST: postgres
+      PGPORT: 5432
+      PGDATABASE: airline
+      PGUSER: airline
+      PGPASSWORD: airline
+
+volumes:
+  postgres_data:

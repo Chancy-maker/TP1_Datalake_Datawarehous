@@ -1,0 +1,10 @@
+# Données brutes : jamais commitées, l'utilisateur les place dans ./data
+data/*
+!data/.gitkeep
+
+# Python
+__pycache__/
+*.pyc
+
+# OS
+.DS_Store
